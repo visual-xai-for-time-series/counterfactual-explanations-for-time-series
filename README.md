@@ -271,6 +271,14 @@ counterfactual-explanations-for-time-series/
 │   ├── example_metrics_evaluation.py          # Comprehensive metrics demo
 │   └── run_all.py                             # Execute all examples
 ├── models/                       # Pre-trained models
+├── .agents/                      # Spec-coding packet & repository agent rules
+│   ├── AGENTS.md                 # Workflow rules & repository invariants
+│   ├── agent.md -> AGENTS.md     # Symlink to AGENTS.md
+│   ├── rules/AGENTS.md           # Auto-discovered symlink -> ../AGENTS.md
+│   ├── spec.md                   # Living baseline specification
+│   ├── tasks.md                  # Ordered task packet
+│   └── evidence.md               # Verification checklist & recorded runs
+├── pyproject.toml                # Package build & dependency configuration
 └── requirements.txt              # Dependencies
 ```
 
