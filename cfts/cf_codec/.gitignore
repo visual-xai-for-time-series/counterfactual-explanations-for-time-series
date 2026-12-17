@@ -1,0 +1,5 @@
+# Experiment results
+experiments/results/
+
+# Presentation source and figure subdirectories (keep top-level PDFs)
+presentation/*/

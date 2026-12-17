@@ -1,308 +1,269 @@
 """
 cf_codec.codec - CoDec: modular decomposition-based counterfactual search.
 
-Generalizes IMFACT (single decomposition, single reference, greedy
-index-matched substitution - see ``cfts/cf_imfact/imfact.py``) into a
-framework where reference selection, decomposition, matching, and
-perturbation are all swappable, per ``CoDec_workplan.md`` and
-``CoDec_presentation.pdf``.
+Generalizes IMFACT (EMD, one nearest-unlike-neighbour donor, index-matched
+IMF swaps - ``cfts/cf_imfact``) into an encode -> intervene -> decode search
+with swappable parts:
 
-Two entry points:
+1. reference selection - ``"nun"`` (k nearest donors, tried in order),
+   ``"hybrid"`` (ranked by distance and classifier margin) or ``"composite"``
+   (one donor per component, stitched from the k nearest donors);
+2. decomposition - see :mod:`cfts.cf_codec.decompositions`;
+3. matching - see :mod:`cfts.cf_codec.matching`;
+4. search - which components to blend toward their donor, and how far
+   (``search_strategy``, see :class:`CoDecPipeline`).
 
-- :class:`CoDecPipeline` - the encode -> intervene -> decode search loop
-  (``CoDec_presentation.pdf`` slide 6, "The CoDec Approach") as a standalone,
-  classifier-framework-agnostic object. It only needs a
-  ``predict_fn(np.ndarray (C, L)) -> np.ndarray (n_classes,)`` callable, in
-  keeping with the "Classifier scope: black-box, no gradients" slide.
-- :func:`codec_cf` - the public function every other method in this
-  repository exposes (see ``cfts/cf__abstract/abstract.py``'s ``CFMethod``
-  contract). It's a thin ``torch.nn.Module`` adapter: normalise the sample
-  and dataset, wire up the requested strategies from
-  :mod:`cfts.cf_codec.decompositions` / ``.matching`` / ``.references`` /
-  ``.perturbation``, and hand off to :class:`CoDecPipeline`.
-
-Scope of this pass
--------------------
-This module implements the *algorithm* (workplan §2's core interfaces plus
-Phases 1-4: decomposition, reference selection, matching, perturbation, and
-the retry/search loop) with all eight decomposers from the "Choosing a
-Decomposition" heuristic table (:mod:`cfts.cf_codec.decompositions`), two
-reference selectors, two matchers and two perturbers - deliberately a *way
-smaller* file layout than ``CoDec_workplan.md`` §1's proposed nested
-``codec/`` package tree (no ``experiments/`` tests directory beyond
-``test_codec.py``, no YAML config schema). Explicitly out of scope here, per
-the workplan's own phasing and its §8 "do not resolve unilaterally" list:
-
-- Phase 5/6's evaluation harness - dataset registry, baseline-method
-  wrappers, and the full 128 UCR + 30 UEA archive runner (a smaller
-  per-dataset version lives in ``experiments/compare_ucr.py``). Wrapping
-  baselines is flagged in the workplan itself as a team decision, not a
-  coding task.
-- Barycenter / typicality-anchored / generative reference selectors, and
-  ``multi_reference`` perturbation - each is a registry entry away (see
-  ``references.REFERENCE_SELECTORS`` / ``perturbation.PERTURBERS``) but
-  needs materially more design work (the generative selector is also
-  explicitly flagged in the workplan as a later-stage, do-not-build-yet
-  idea).
+The pipeline returns the first candidate the classifier assigns to the
+target class, or the candidate with the highest target score if the
+``max_iter`` budget runs out.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Callable, Tuple
+from typing import Callable, Iterator, NamedTuple, Tuple
 
 import numpy as np
 import torch
 
 from cfts.cf__abstract.abstract import (
     detach_to_numpy,
-    numpy_to_torch,
     ensure_ncl,
+    numpy_to_torch,
     revert_orientation,
     subsample_dataset,
 )
-from cfts.cf_codec.decompositions import make_decomposer
-from cfts.cf_codec.matching import make_matcher
-from cfts.cf_codec.perturbation import make_perturber
-from cfts.cf_codec.references import CompositeReferenceSelector, make_reference_selector
+from cfts.cf_codec.decompositions import Decomposer, make_decomposer
+from cfts.cf_codec.matching import match
+
+SEARCH_STRATEGIES = ("discrete", "graduated", "coarse_to_fine", "single_feature")
+REFERENCE_SELECTIONS = ("nun", "hybrid", "composite")
 
 
 @dataclass
 class CoDecResult:
-    """Search-trace output of :meth:`CoDecPipeline.run`.
-
-    Mirrors ``CoDec_workplan.md`` §2's ``CoDecResult`` dataclass, with one
-    addition (``scores``) needed to satisfy this repository's ``<name>_cf``
-    contract, which always returns model scores alongside the counterfactual.
-    """
-
     x_cf: np.ndarray
     scores: np.ndarray
     valid: bool
-    n_substitutions: int          # count of components changed (workplan §5: NOT raw time points)
-    sparsity: int                 # same count, kept as a separate field for parity with the workplan spec
-    substituted_components: list  # [(channel, component_idx), ...] for the returned candidate
-    proximity: float              # L2 distance to the original query
-    reference_index: int          # pool position that donated the winning candidate; -1 for composite/none
-    history: list = field(default_factory=list)  # one entry per search iteration, for debugging/plots
+    n_substitutions: int  # number of components touched, not time points
+    substituted_components: list  # [(channel, component_idx), ...]
+    proximity: float  # L2 distance to the query
+    reference_index: int  # position in the donor ranking; -1 for composite / none
+    history: list = field(default_factory=list)  # one entry per classifier query
+
+
+class Slot(NamedTuple):
+    """One substitutable component: query component ``comp`` of ``channel``,
+    its matched ``donor`` component and the matching ``cost``."""
+
+    channel: int
+    comp: int
+    donor: np.ndarray
+    cost: float
+
+
+def _minmax(v: np.ndarray) -> np.ndarray:
+    span = v.max() - v.min()
+    return (v - v.min()) / span if span > 1e-12 else np.zeros_like(v)
 
 
 class CoDecPipeline:
-    """Orchestrates the retry loop from the CoDec Approach figure: select
-    reference(s) -> decompose -> match -> select component(s) to try ->
-    perturb -> reconstruct -> query classifier -> if invalid, widen the
-    substituted-component set or advance to the next reference, up to
-    ``max_iter`` -> return the best valid candidate found (or the best
-    invalid attempt, with ``valid=False``).
+    """Framework-agnostic CoDec search.
 
-    Framework-agnostic by design: ``predict_fn`` is a plain callable, not a
-    ``torch.nn.Module`` - see :func:`codec_cf` for the PyTorch adapter used
-    by the rest of this repository.
+    ``predict_fn`` maps a batch ``(N, C, L)`` to scores ``(N, n_classes)``.
+
+    Search strategies (each step is one classifier query):
+
+    - ``"discrete"``: add components cheapest-first, blending each to ``blend``
+      (1.0 = full swap) - IMFACT's greedy widening.
+    - ``"graduated"``: advance the blend weight of every unlocked component by
+      ``graduated_step`` (scaled by its remaining distance to the donor); unlock
+      the next component once all are fully swapped.
+    - ``"coarse_to_fine"``: try each new component at ``escalation_levels``
+      before committing it as a full swap.
+    - ``"single_feature"``: discrete widening restricted to one channel at a
+      time, channels ordered by ``channel_score`` (``"variance"`` - most
+      varying component, or ``"distance"`` - largest matching cost).
+
+    For ``"nun"``/``"hybrid"`` the schedule is replayed for each of the ``k``
+    ranked donors until a valid counterfactual is found or the budget is spent.
     """
 
     def __init__(
         self,
-        decomposer,
-        reference_selector,
-        matcher,
-        perturber,
+        decomposer: Decomposer,
         predict_fn: Callable[[np.ndarray], np.ndarray],
-        max_iter: int = 20,
+        reference_selection: str = "composite",
+        matching: str = "hungarian",
+        cost_fn: str = "dominant_frequency",
+        search_strategy: str = "discrete",
+        blend: float = 1.0,
         k: int = 5,
-        widen_on_failure: bool = True,
-        component_order: str = "cost_asc",
+        max_iter: int = 20,
+        graduated_step: float = 0.2,
+        escalation_levels: tuple = (0.25, 0.5, 0.75, 1.0),
+        channel_score: str = "variance",
     ):
-        if component_order not in ("cost_asc", "cost_desc"):
-            raise ValueError("component_order must be 'cost_asc' or 'cost_desc'")
+        if reference_selection not in REFERENCE_SELECTIONS:
+            raise ValueError(f"reference_selection must be one of {REFERENCE_SELECTIONS}")
+        if search_strategy not in SEARCH_STRATEGIES:
+            raise ValueError(f"search_strategy must be one of {SEARCH_STRATEGIES}")
+        if channel_score not in ("variance", "distance"):
+            raise ValueError("channel_score must be 'variance' or 'distance'")
         self.decomposer = decomposer
-        self.reference_selector = reference_selector
-        self.matcher = matcher
-        self.perturber = perturber
         self.predict_fn = predict_fn
-        self.max_iter = max_iter
+        self.reference_selection = reference_selection
+        self.matching = matching
+        self.cost_fn = cost_fn
+        self.search_strategy = search_strategy
+        self.blend = blend
         self.k = k
-        self.widen_on_failure = widen_on_failure
-        self.component_order = component_order
-        self.is_composite = isinstance(reference_selector, CompositeReferenceSelector)
+        self.max_iter = max_iter
+        self.graduated_step = graduated_step
+        self.escalation_levels = tuple(escalation_levels)
+        self.channel_score = channel_score
 
-    def run(
-        self,
-        x: np.ndarray,
-        candidates: np.ndarray,
-        label_orig: int,
-        target_class: int | None,
-        scores_orig: np.ndarray,
-        verbose: bool = False,
-    ) -> CoDecResult:
-        """
-        Parameters
-        ----------
-        x:
-            Query series, shape ``(C, L)``.
-        candidates:
-            Target-class (or any-unlike-``label_orig``) donor pool, shape
-            ``(N, C, L)``. Must be non-empty.
-        label_orig, scores_orig:
-            The query's original predicted label and score vector.
-        target_class:
-            Desired class, or ``None`` to accept any flip away from
-            ``label_orig``.
-        """
-        C, L = x.shape
-        best = {
-            "candidate": x.copy(),
-            "scores": scores_orig.copy(),
-            "key": self._rank_key(scores_orig, label_orig, target_class),
-            "n_active": 0,
-            "active_components": [],
-            "ref_pos": -1,
-        }
-        history: list = []
-        valid_found = False
-        iterations = 0
+    # -- reference selection ------------------------------------------------
 
-        query_components = [self.decomposer.decompose(x[c]) for c in range(C)]
+    def _rank_donors(self, x, pool, label_orig, target_class) -> np.ndarray:
+        dist = np.linalg.norm((pool - x[None]).reshape(len(pool), -1), axis=1)
+        if self.reference_selection == "hybrid" and target_class is not None:
+            scores = self.predict_fn(pool)
+            margin = scores[:, target_class] - scores[:, label_orig]
+            dist = 0.6 * _minmax(dist) + 0.4 * (1.0 - _minmax(margin))
+        return np.argsort(dist, kind="stable")[: self.k]
 
-        pool = self.reference_selector.select(x, candidates, k=min(self.k, len(candidates)))
-        references_to_try = [None] if self.is_composite else list(pool)
-
-        for ref_pos, ref in enumerate(references_to_try):
-            if valid_found or iterations >= self.max_iter:
-                break
-
-            slots = self._build_slots(query_components, ref, pool, C)
-            if not slots:
-                continue
-            order = np.argsort([s["cost"] for s in slots])
-            if self.component_order == "cost_desc":
-                order = order[::-1]
-
-            active_idx: list = []
-            for pos in order:
-                if iterations >= self.max_iter:
-                    break
-                if self.widen_on_failure:
-                    active_idx.append(int(pos))
-                    current_active = list(active_idx)
-                else:
-                    current_active = [int(pos)]
-
-                candidate = self._apply(query_components, slots, current_active, C)
-                scores_cand = self.predict_fn(candidate)
-                label_cand = int(np.argmax(scores_cand))
-                iterations += 1
-
-                is_valid = (
-                    label_cand == target_class if target_class is not None else label_cand != label_orig
-                )
-                rank_key = self._rank_key(scores_cand, label_orig, target_class)
-                active_components = [(slots[i]["channel"], slots[i]["comp_idx"]) for i in current_active]
-
-                history.append(
-                    {
-                        "iteration": iterations,
-                        "reference": "composite" if self.is_composite else ref_pos,
-                        "n_active": len(current_active),
-                        "active_components": active_components,
-                        "predicted_label": label_cand,
-                        "valid": is_valid,
-                    }
-                )
-                if verbose:
-                    ref_tag = "composite" if self.is_composite else f"ref={ref_pos}"
-                    print(
-                        f"[CoDecPipeline] iter {iterations:3d} {ref_tag} "
-                        f"n_active={len(current_active):2d} predicted={label_cand} valid={is_valid}"
-                    )
-
-                if is_valid or rank_key > best["key"]:
-                    best = {
-                        "candidate": candidate,
-                        "scores": scores_cand,
-                        "key": rank_key,
-                        "n_active": len(current_active),
-                        "active_components": active_components,
-                        "ref_pos": -1 if self.is_composite else ref_pos,
-                    }
-                if is_valid:
-                    valid_found = True
-                    break
-
-        return CoDecResult(
-            x_cf=best["candidate"],
-            scores=best["scores"],
-            valid=valid_found,
-            n_substitutions=best["n_active"],
-            sparsity=best["n_active"],
-            substituted_components=best["active_components"],
-            proximity=float(np.linalg.norm(best["candidate"] - x)),
-            reference_index=best["ref_pos"],
-            history=history,
-        )
-
-    # -- internals ------------------------------------------------------
-
-    @staticmethod
-    def _rank_key(scores: np.ndarray, label_orig: int, target_class: int | None) -> float:
-        """Best-effort search heuristic: higher is "closer to done". Used
-        only to pick a fallback candidate when no valid flip is found within
-        ``max_iter`` - not a substitute for the proximity/plausibility
-        metrics the workplan's Phase 5 evaluation harness would report."""
-        return float(scores[target_class]) if target_class is not None else float(-scores[label_orig])
-
-    def _build_slots(self, query_components: list, ref, pool: np.ndarray, C: int) -> list:
-        """Per-channel, per-component candidate substitutions for one
-        reference (or, for composite selection, for the whole pool at once).
-        Each slot is ``{"channel", "comp_idx", "ref_component", "cost"}``."""
-        slots: list = []
-        for c in range(C):
-            q_comp_c = query_components[c]
-            if self.is_composite:
-                donor_comp, _donor_src, donor_cost = self.reference_selector.select_components(
-                    q_comp_c, pool[:, c, :]
-                )
-                for qi in range(len(q_comp_c)):
-                    slots.append(
-                        {"channel": c, "comp_idx": qi, "ref_component": donor_comp[qi], "cost": float(donor_cost[qi])}
-                    )
-            else:
-                ref_components_c = self.decomposer.decompose(ref[c])
-                pairs, costs = self.matcher.match(q_comp_c, ref_components_c, return_costs=True)
-                for (qi, ri), cost in zip(pairs, costs):
-                    ref_comp = (
-                        ref_components_c[ri]
-                        if 0 <= ri < len(ref_components_c)
-                        else np.zeros_like(q_comp_c[qi])
-                    )
-                    slots.append({"channel": c, "comp_idx": qi, "ref_component": ref_comp, "cost": float(cost)})
+    def _slots(self, query: list, donor: np.ndarray) -> list[Slot]:
+        slots = []
+        for c, q in enumerate(query):
+            ref = self.decomposer.decompose(donor[c])
+            idx, cost = match(q, ref, self.matching, self.cost_fn)
+            slots += [Slot(c, i, ref[j] if j >= 0 else np.zeros_like(q[i]), float(cost[i])) for i, j in enumerate(idx)]
         return slots
 
-    def _apply(self, query_components: list, slots: list, active_idx: list, C: int) -> np.ndarray:
-        """Reconstruct a candidate series with the active slots perturbed."""
-        cand_components = [comp.copy() for comp in query_components]
-        for idx in active_idx:
-            s = slots[idx]
-            new_comp = self.perturber.perturb(query_components[s["channel"]][s["comp_idx"]], s["ref_component"])
-            cand_components[s["channel"]][s["comp_idx"]] = new_comp
-        return np.stack(
-            [self.decomposer.reconstruct(cand_components[c]) for c in range(C)], axis=0
-        ).astype(np.float32)
+    def _composite_slots(self, query: list, donors: np.ndarray) -> list[Slot]:
+        """Per query component, the cheapest matched component over all donors."""
+        slots = []
+        for c, q in enumerate(query):
+            best_donor, best_cost = q.copy(), np.full(len(q), np.inf)
+            for d in donors:
+                ref = self.decomposer.decompose(d[c])
+                idx, cost = match(q, ref, self.matching, self.cost_fn)
+                better = (idx >= 0) & (cost < best_cost)
+                best_donor[better], best_cost[better] = ref[idx[better]], cost[better]
+            slots += [Slot(c, i, best_donor[i], float(best_cost[i])) for i in range(len(q))]
+        return slots
+
+    def _references(self, x, pool, label_orig, target_class) -> Iterator[tuple[int, list[Slot]]]:
+        query = self._query
+        order = self._rank_donors(x, pool, label_orig, target_class)
+        if self.reference_selection == "composite":
+            yield -1, self._composite_slots(query, pool[order])
+        else:
+            for pos, i in enumerate(order):
+                yield pos, self._slots(query, pool[i])
+
+    # -- search schedules: each yields {slot index: blend weight} --------------
+
+    def _discrete(self, slots, order) -> Iterator[dict]:
+        active = []
+        for i in order:
+            active.append(i)
+            yield {j: self.blend for j in active}
+
+    def _coarse_to_fine(self, slots, order) -> Iterator[dict]:
+        committed = {}
+        for i in order:
+            for level in self.escalation_levels:
+                yield {**committed, i: level}
+            committed[i] = 1.0
+
+    def _graduated(self, slots, order) -> Iterator[dict]:
+        dist = [np.linalg.norm(s.donor - self._query[s.channel][s.comp]) for s in slots]
+        order, t = list(order), {}
+        while True:
+            if not t or all(w >= 1.0 for w in t.values()):
+                if not order:
+                    return
+                t[order.pop(0)] = 0.0
+            remaining = {i: (1.0 - w) * dist[i] for i, w in t.items()}
+            top = max(remaining.values())
+            for i in t:
+                t[i] = min(1.0, t[i] + self.graduated_step * (remaining[i] / top if top > 1e-12 else 1.0))
+            yield dict(t)
+
+    def _single_feature(self, slots, order) -> Iterator[dict]:
+        channels = sorted({s.channel for s in slots})
+        if self.channel_score == "variance":
+            score = {c: max(np.var(comp) for comp in self._query[c]) for c in channels}
+        else:
+            score = {c: max(s.cost for s in slots if s.channel == c) for c in channels}
+        for c in sorted(channels, key=lambda c: -score[c]):
+            yield from self._discrete(slots, [i for i in order if slots[i].channel == c])
+
+    # -- main loop ------------------------------------------------------------
+
+    def _compose(self, slots: list[Slot], weights: dict) -> np.ndarray:
+        comps = [q.copy() for q in self._query]
+        for i, t in weights.items():
+            s = slots[i]
+            comps[s.channel][s.comp] = (1.0 - t) * self._query[s.channel][s.comp] + t * s.donor
+        return np.stack([self.decomposer.reconstruct(c) for c in comps]).astype(np.float32)
+
+    def run(self, x: np.ndarray, pool: np.ndarray, label_orig: int, target_class: int | None,
+            verbose: bool = False) -> CoDecResult:
+        """``x``: query ``(C, L)``; ``pool``: non-empty donor series ``(N, C, L)``
+        from the target class (or any class but ``label_orig``)."""
+        def is_valid(label):
+            return label == target_class if target_class is not None else label != label_orig
+
+        def rank_key(scores):
+            return scores[target_class] if target_class is not None else -scores[label_orig]
+
+        self._query = [self.decomposer.decompose(x[c]) for c in range(x.shape[0])]
+        schedule = getattr(self, f"_{self.search_strategy}")
+        scores0 = self.predict_fn(x[None])[0]
+        best = dict(x=x.copy(), scores=scores0, key=rank_key(scores0), comps=[], ref=-1, valid=False)
+        history = []
+
+        for ref_pos, slots in self._references(x, pool, label_orig, target_class):
+            order = list(np.argsort([s.cost for s in slots], kind="stable"))
+            for weights in schedule(slots, order):
+                if len(history) >= self.max_iter:
+                    break
+                cand = self._compose(slots, weights)
+                scores = self.predict_fn(cand[None])[0]
+                label = int(np.argmax(scores))
+                comps = [(slots[i].channel, slots[i].comp) for i in weights]
+                valid = is_valid(label)
+                history.append(dict(reference=ref_pos, components=comps,
+                                    weights=[round(float(w), 3) for w in weights.values()],
+                                    predicted=label, valid=valid))
+                if verbose:
+                    print(f"[CoDec] iter {len(history):3d} ref={ref_pos} n={len(comps)} predicted={label} valid={valid}")
+                if valid or rank_key(scores) > best["key"]:
+                    best = dict(x=cand, scores=scores, key=rank_key(scores), comps=comps, ref=ref_pos, valid=valid)
+                if valid:
+                    break
+            if best["valid"] or len(history) >= self.max_iter:
+                break
+
+        return CoDecResult(
+            x_cf=best["x"], scores=best["scores"], valid=best["valid"], n_substitutions=len(best["comps"]),
+            substituted_components=best["comps"], proximity=float(np.linalg.norm(best["x"] - x)),
+            reference_index=best["ref"], history=history,
+        )
 
 
 ####
 # CoDec: Counterfactual Decomposition (2026, in progress)
 #
-# Paper: N/A yet - this generalizes IMFACT (Schlegel et al., XKDD @ ECML-PKDD
-#        2026, see cfts/cf_imfact/imfact.py) into a modular framework per
-#        CoDec_workplan.md / CoDec_presentation.pdf.
+# Paper: N/A yet - generalizes IMFACT (Schlegel et al., XKDD @ ECML-PKDD 2026,
+#        see cfts/cf_imfact/imfact.py) into a modular framework.
 #
-# Strategy: encode -> intervene -> decode. Pick reference(s) from the target
-# class (nearest-unlike-neighbor, or a per-component composite stitched from
-# several candidates), decompose query and reference(s) into components with
-# a swappable decomposer, align components across series via a swappable
-# matcher, substitute the cheapest-to-swap components first and widen the
-# substituted set (or advance to the next reference) until the classifier
-# flips or the iteration budget runs out.
+# Strategy: encode -> intervene -> decode. Decompose the query and target-class
+# donors into components, align them, and blend the cheapest-to-swap
+# components toward their donors until the classifier flips.
 ####
 
 def codec_cf(
@@ -316,173 +277,86 @@ def codec_cf(
     cost_fn: str = "dominant_frequency",
     perturbation: str = "replace",
     interpolate_step: float = 0.5,
-    component_order: str = "cost_asc",
+    search_strategy: str = "discrete",
+    graduated_step: float = 0.2,
+    escalation_levels: tuple = (0.25, 0.5, 0.75, 1.0),
+    channel_score: str = "variance",
     k: int = 5,
     max_iter: int = 20,
     max_imfs: int = 6,
     decomposer_kwargs: dict | None = None,
-    widen_on_failure: bool = True,
     max_samples: int | None = None,
     verbose: bool = False,
     return_result: bool = False,
     *args,
     **kwargs,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """CoDec counterfactual explanation for time series classification.
-
-    Follows the same signature pattern as every other CF method in this
-    repository (``imfact_cf``, ``wachter_genetic_cf``, ...) so it plugs
-    straight into the existing evaluation and example scripts.
+    """CoDec counterfactual for time series classification.
 
     Parameters
     ----------
-    sample:
-        Query time series; 1-D ``(L,)``, ``(C, L)`` or ``(L, C)``.
-    model:
-        PyTorch classifier with signature ``forward(B, C, L) -> (B, n_classes)``.
-    target_class:
-        Desired class. When ``None``, any class different from the query's
-        predicted class is accepted (matches ``imfact_cf``'s behaviour).
-    dataset:
-        Training set as a sequence of ``(x, y)`` pairs, or an
-        ``(N, C, L)``-shaped array with a matching label array - used as the
-        donor pool for reference selection.
-    decomposition:
-        ``"emd"`` (IMFACT baseline, wraps ``emd.sift.sift``), ``"wavelet"``
-        (multi-level DWT via PyWavelets), ``"fourier"`` (trend + STFT
-        frequency bands), ``"stl"`` (trend/seasonal/residual, falls back to
-        ``"fourier"`` when no period is detected), ``"eigen"`` (per-channel
-        SSA), ``"shapelet"`` (localized high-variance windows), ``"changepoint"``
-        (piecewise-constant regime segmentation via ``ruptures``), or
-        ``"quantile"`` (robust rolling-median trend + spike/noise split).
-        See :mod:`cfts.cf_codec.decompositions` and the "Choosing a
-        Decomposition" heuristic table in ``CoDec_presentation.pdf``.
-    reference_selection:
-        ``"composite"`` (favored - per-component donor stitched from the
-        ``k`` nearest candidates) or ``"nun"`` (single nearest-unlike-neighbor,
-        exact IMFACT behaviour). See :mod:`cfts.cf_codec.references`.
-    matching:
-        ``"hungarian"`` (favored - optimal assignment via ``cost_fn``) or
-        ``"index"`` (naive positional pairing). See :mod:`cfts.cf_codec.matching`.
-    cost_fn:
-        Feature used by the Hungarian matcher's cost matrix: ``"dominant_frequency"``,
-        ``"energy"``, or ``"spectral_similarity"``. Ignored when ``matching="index"``.
-    perturbation:
-        ``"replace"`` (direct substitution, IMFACT baseline) or ``"interpolate"``
-        (blend ``interpolate_step`` of the way toward the donor component).
-        See :mod:`cfts.cf_codec.perturbation`.
-    component_order:
-        Order in which components are added to the substituted set as the
-        search widens: ``"cost_asc"`` (cheapest/most-similar first, default)
-        or ``"cost_desc"``.
-    k:
-        Size of the candidate reference pool (number of NUN candidates
-        considered, or the composite selector's donor pool size).
-    max_iter:
-        Maximum number of classifier queries before returning the best
-        candidate found.
-    max_imfs:
-        Maximum IMFs per channel. Only used when ``decomposition="emd"``.
-    decomposer_kwargs:
-        Extra keyword arguments forwarded to the chosen decomposer's
-        constructor (merged after ``max_imfs`` for ``"emd"``), e.g.
-        ``{"wavelet": "sym4"}`` for ``"wavelet"``, ``{"period": 24}`` for
-        ``"stl"``, ``{"n_components": 6}`` for ``"eigen"``,
-        ``{"shapelet_length": 15}`` for ``"shapelet"``, ``{"penalty": 5.0}``
-        for ``"changepoint"``, or ``{"low_q": 0.05, "high_q": 0.95}`` for
-        ``"quantile"``. See each class's constructor in
-        :mod:`cfts.cf_codec.decompositions` for its full parameter set.
-    widen_on_failure:
-        If ``True`` (default), grow the substituted-component set by one
-        each failed attempt (cumulative). If ``False``, try each component
-        individually instead of accumulating.
-    max_samples:
-        Optional cap on how many ``dataset`` items to consider (stratified
-        subsample), for large training sets.
-    verbose:
-        Print per-iteration diagnostics when ``True``.
-    return_result:
-        When ``True``, also return the full :class:`CoDecResult` (validity,
-        sparsity-by-components, substituted component indices, search
-        history) alongside ``(counterfactual, scores)``.
+    sample: query series, ``(L,)``, ``(C, L)`` or ``(L, C)``.
+    model: PyTorch classifier, ``forward(B, C, L) -> (B, n_classes)``.
+    target_class: desired class; ``None`` accepts any other class.
+    dataset: donor pool, a sequence of ``(x, y)`` pairs (``y`` index or one-hot).
+    decomposition: a key of :data:`cfts.cf_codec.decompositions.DECOMPOSERS`.
+    reference_selection: ``"composite"``, ``"nun"`` or ``"hybrid"``.
+    matching / cost_fn: see :func:`cfts.cf_codec.matching.match`.
+    perturbation: ``"replace"`` (full swap) or ``"interpolate"`` (blend
+        ``interpolate_step`` toward the donor); used by ``"discrete"`` and
+        ``"single_feature"`` search.
+    search_strategy, graduated_step, escalation_levels, channel_score:
+        see :class:`CoDecPipeline`.
+    k: number of ranked donors.
+    max_iter: classifier-query budget.
+    max_imfs: IMF cap for ``decomposition="emd"``.
+    decomposer_kwargs: extra constructor arguments for the decomposer.
+    max_samples: optional stratified cap on ``dataset``.
+    return_result: also return the :class:`CoDecResult`.
 
     Returns
     -------
-    counterfactual : np.ndarray
-        In the same shape / orientation as ``sample``.
-    scores : np.ndarray, shape (n_classes,)
-        Model output scores for the counterfactual.
-    result : CoDecResult
-        Only returned when ``return_result=True``.
-
-    Example
-    -------
-    >>> cf, scores = codec_cf(sample, model, dataset=dataset, target_class=1)
-    >>> cf, scores, result = codec_cf(sample, model, dataset=dataset, verbose=True, return_result=True)
-    >>> result.valid, result.sparsity
+    ``(counterfactual, scores)`` (plus the result if ``return_result``), the
+    counterfactual in the orientation of ``sample``.
     """
     device = next(model.parameters()).device
-
     if max_samples is not None:
         dataset = subsample_dataset(dataset, max_samples)
-    sample_cl, ts, ori = ensure_ncl(sample, dataset)
-    C, L = sample_cl.shape
+    sample_cl, pool, ori = ensure_ncl(sample, dataset)
+    labels = np.array([np.argmax(y) if np.ndim(y) else int(y) for _, y in dataset])
 
-    raw_labels = np.array([item[1] for item in dataset])
-    labels = np.argmax(raw_labels, axis=1).astype(int) if raw_labels.ndim > 1 else raw_labels.astype(int)
-
-    def _predict(x_cl: np.ndarray) -> np.ndarray:
+    def predict(batch: np.ndarray) -> np.ndarray:
         with torch.no_grad():
-            return detach_to_numpy(model(numpy_to_torch(x_cl.reshape(1, C, L), device))).reshape(-1)
+            return np.concatenate([
+                detach_to_numpy(model(numpy_to_torch(batch[i : i + 256], device)))
+                for i in range(0, len(batch), 256)
+            ])
 
-    scores_orig = _predict(sample_cl)
+    scores_orig = predict(sample_cl[None])[0]
     label_orig = int(np.argmax(scores_orig))
+    pool = pool[labels == target_class] if target_class is not None else pool[labels != label_orig]
 
-    mask = (labels == target_class) if target_class is not None else (labels != label_orig)
-    candidates = ts[mask]
-
-    if len(candidates) == 0:
-        # No usable donor pool: conservative fallback, mirrors imfact_cf.
+    if len(pool) == 0:  # no donors: return the query unchanged
         x_cf = revert_orientation(sample_cl, ori)
-        if not return_result:
-            return x_cf, scores_orig
-        return x_cf, scores_orig, CoDecResult(
-            x_cf=x_cf, scores=scores_orig, valid=False, n_substitutions=0, sparsity=0,
-            substituted_components=[], proximity=0.0, reference_index=-1, history=[],
-        )
+        result = CoDecResult(x_cf, scores_orig, False, 0, [], 0.0, -1)
+        return (x_cf, scores_orig, result) if return_result else (x_cf, scores_orig)
 
     dec_kwargs = {"max_imfs": max_imfs} if decomposition == "emd" else {}
     dec_kwargs.update(decomposer_kwargs or {})
-    decomposer = make_decomposer(decomposition, **dec_kwargs)
-    matcher = make_matcher(matching, **({"cost_fn": cost_fn} if matching == "hungarian" else {}))
-    perturber = make_perturber(perturbation, **({"step": interpolate_step} if perturbation == "interpolate" else {}))
-    if reference_selection == "composite":
-        reference_selector = make_reference_selector("composite", decomposer=decomposer, matcher=matcher, pool_k=k)
-    else:
-        reference_selector = make_reference_selector(reference_selection)
-
     pipeline = CoDecPipeline(
-        decomposer=decomposer,
-        reference_selector=reference_selector,
-        matcher=matcher,
-        perturber=perturber,
-        predict_fn=_predict,
-        max_iter=max_iter,
+        decomposer=make_decomposer(decomposition, **dec_kwargs),
+        predict_fn=predict,
+        reference_selection=reference_selection,
+        matching=matching,
+        cost_fn=cost_fn,
+        search_strategy=search_strategy,
+        blend=interpolate_step if perturbation == "interpolate" else 1.0,
         k=k,
-        widen_on_failure=widen_on_failure,
-        component_order=component_order,
+        max_iter=max_iter,
+        graduated_step=graduated_step,
+        escalation_levels=escalation_levels,
+        channel_score=channel_score,
     )
-    result = pipeline.run(
-        x=sample_cl,
-        candidates=candidates,
-        label_orig=label_orig,
-        target_class=target_class,
-        scores_orig=scores_orig,
-        verbose=verbose,
-    )
-
-    x_cf = revert_orientation(result.x_cf, ori)
-    result.x_cf = x_cf
-    if return_result:
-        return x_cf, result.scores, result
-    return x_cf, result.scores
+    result = pipeline.run(sample_cl, pool, label_orig, target_class, verbose=verbose)
+    result.x_cf = revert_orientation(result.x_cf, ori)
+    return (result.x_cf, result.scores, result) if return_result else (result.x_cf, result.scores)

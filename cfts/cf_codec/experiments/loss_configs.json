@@ -1,0 +1,35 @@
+{
+ "disjointcnn_std_bs32": {
+  "cbf": "full_smooth",
+  "cricket": "logit_adjust",
+  "ecg5000": "sqrt",
+  "faultdetectiona": "sqrt",
+  "forda": "sqrt_smooth",
+  "fruitflies": "sqrt_smooth",
+  "heartbeat": "full",
+  "twopatterns": "smooth",
+  "yoga": "smooth"
+ },
+ "simplecnn": {
+  "cbf": "full",
+  "cricket": "full",
+  "ecg5000": "sqrt_smooth",
+  "faultdetectiona": "full_smooth",
+  "forda": "full",
+  "fruitflies": "plain",
+  "heartbeat": "logit_adjust",
+  "twopatterns": "full",
+  "yoga": "sqrt"
+ },
+ "tcn": {
+  "cbf": "full",
+  "cricket": "full_smooth",
+  "ecg5000": "sqrt_smooth",
+  "faultdetectiona": "sqrt_smooth",
+  "forda": "plain",
+  "fruitflies": "sqrt",
+  "heartbeat": "sqrt_smooth",
+  "twopatterns": "full_smooth",
+  "yoga": "sqrt"
+ }
+}

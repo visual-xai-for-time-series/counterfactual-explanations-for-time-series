@@ -147,3 +147,7 @@ data/
 lightning_logs/
 
 .DS_Store
+
+models/*.json
+models/legacy/*.json
+

@@ -1976,19 +1976,19 @@ saliency_mask, embedded_instance, prediction = timexplusplus_explanation(
 #### 33. CoDec - Counterfactual Decomposition (2026, in progress)
 **Implementation:** `cfts/cf_codec/`
 
-**Status: prototype / work in progress.** No standalone publication yet - CoDec generalizes IMFACT (#14) into a modular framework and is being validated ahead of a September 2026 planning meeting; see `cfts/cf_codec/CoDec_workplan.md` and `CoDec_presentation.pdf` for the design docs this implementation follows.
+**Status: prototype / work in progress.** No standalone publication yet - CoDec generalizes IMFACT (#14) into a modular framework and is being validated ahead of a September 2026 planning meeting; see `cfts/cf_codec/workplan/CoDec_workplan.md` and `cfts/cf_codec/presentation/CoDec_presentation.pdf` for the design docs this implementation follows, and `cfts/cf_codec/README.md` for the evaluation protocol and results.
 
 **Description:** Generalizes IMFACT's single-decomposition (EMD), single-reference (NUN), greedy index-matched pipeline into a framework where reference selection, decomposition, matching, and perturbation are each independently swappable. Given a query series and a fitted black-box classifier, it decomposes the query into components, substitutes one or more components with a matched donor's components, and reconstructs - widening the substituted-component set or advancing to the next reference on failure until the classifier flips or the search budget is exhausted. Kept classifier-agnostic by design (no gradients).
 
 **Key Features:**
-- **Swappable decomposition** (`cfts/cf_codec/decompositions.py`), one per row of the "Choosing a Decomposition" heuristic table: `"emd"` (wraps `emd.sift.sift`, reproduces IMFACT's IMF baseline), `"wavelet"` (multi-level DWT via PyWavelets), `"fourier"` (trend + STFT frequency bands), `"stl"` (trend/seasonal/residual, ACF-estimated period, falls back to `"fourier"` when none is found), `"eigen"` (Singular Spectrum Analysis - trajectory-matrix SVD + diagonal averaging, applied per channel), `"shapelet"` (localized high-local-variance windows, masked to zero elsewhere), `"changepoint"` (piecewise-constant regime segmentation via `ruptures`), `"quantile"` (robust rolling-median trend + quantile-thresholded spike/noise split). Every strategy reconstructs exactly or near-exactly by construction.
-- **Swappable reference selection** (`references.py`): `"nun"` (exact IMFACT nearest-unlike-neighbor) or `"composite"` (favored - per-component donor stitched from the `k` nearest candidates, so different components can come from different donor series)
-- **Swappable matching** (`matching.py`): `"hungarian"` (favored - optimal cross-series component assignment via `scipy.optimize.linear_sum_assignment`, cost pluggable across dominant-frequency / energy / spectral-similarity) or `"index"` (naive positional fallback)
-- **Swappable perturbation** (`perturbation.py`): `"replace"` (direct substitution, IMFACT baseline) or `"interpolate"` (gradual blend toward the donor component)
+- **Swappable decomposition** (`cfts/cf_codec/decompositions.py`), one per row of the "Choosing a Decomposition" heuristic table: `"emd"` (wraps `emd.sift.sift`, reproduces IMFACT's IMF baseline), `"wavelet"` (multi-level DWT via PyWavelets), `"fourier"` (disjoint log-spaced FFT bands), `"stl"` (trend/seasonal/residual, ACF-estimated period, falls back to `"fourier"` when none is found), `"eigen"` (Singular Spectrum Analysis - trajectory-matrix SVD + diagonal averaging, applied per channel), `"shapelet"` (localized high-local-variance windows, masked to zero elsewhere), `"changepoint"` (piecewise-constant regime segmentation via binary segmentation), `"quantile"` (robust rolling-median trend + quantile-thresholded spike/noise split). Every strategy reconstructs exactly by construction.
+- **Swappable reference selection** (`codec.py`): `"nun"` (IMFACT's nearest-unlike-neighbor, with the `k` nearest donors tried in turn), `"hybrid"` (donors ranked by distance and classifier margin) or `"composite"` (per-component donor stitched from the `k` nearest candidates)
+- **Swappable matching** (`matching.py`): `"hungarian"` (optimal cross-series component assignment via `scipy.optimize.linear_sum_assignment`, cost pluggable across dominant-frequency / energy / spectral-similarity / L2) or `"index"` (naive positional fallback)
+- **Swappable search** (`codec.py`): `"discrete"` (IMFACT-style greedy widening with full swaps, or partial blends via `perturbation="interpolate"`), `"graduated"`, `"coarse_to_fine"` (gradual blending toward the donor) and `"single_feature"` (one channel at a time)
 - **`CoDecPipeline`**: the search loop as a standalone, framework-agnostic object (any `predict_fn`, not just PyTorch) that `codec_cf` adapts to this repository's shared `<name>_cf` contract
-- **Sparsity by components, not raw time points**: `CoDecResult.sparsity` counts substituted components, matching the workplan's explicit reviewer-driven metric correction
+- **Sparsity by components, not raw time points**: `CoDecResult.n_substitutions` counts substituted components, matching the workplan's explicit reviewer-driven metric correction
 
-**Scope note:** this pass implements the algorithm (all eight decomposers, two reference selectors, two matchers, two perturbers, + search loop); the workplan's Phase 5/6 evaluation harness (full 128 UCR + 30 UEA archive runner, baseline-method wrappers, plausibility/robustness metrics) is intentionally not included - a smaller per-dataset ablation lives in `cfts/cf_codec/experiments/compare_ucr.py` instead. See the module docstring in `cfts/cf_codec/codec.py` for the full scope notes.
+**Scope note:** the full 128 UCR + 30 UEA archive runner from the workplan is not included; `cfts/cf_codec/experiments/` holds a per-dataset strategy ablation, a baseline comparison and a cross-dataset analysis over nine datasets. See `cfts/cf_codec/README.md`.
 
 **Reference:**
 ```bibtex
@@ -2010,9 +2010,9 @@ cf, prediction = codec_cf(
     dataset=dataset,
     target_class=1,
     decomposition="emd",              # "emd" | "wavelet" | "fourier" | "stl" | "eigen" | "shapelet" | "changepoint" | "quantile"
-    reference_selection="composite",   # "nun" | "composite"
+    reference_selection="composite",   # "nun" | "hybrid" | "composite"
     matching="hungarian",              # "hungarian" | "index"
-    cost_fn="dominant_frequency",      # "dominant_frequency" | "energy" | "spectral_similarity"
+    cost_fn="dominant_frequency",      # "dominant_frequency" | "energy" | "spectral_similarity" | "l2_distance"
     perturbation="replace",            # "replace" | "interpolate"
     k=5,
     max_iter=20,
@@ -2021,7 +2021,7 @@ cf, prediction = codec_cf(
 
 # Full search trace (validity, sparsity-by-components, substituted indices, history)
 cf, prediction, result = codec_cf(sample, model, dataset=dataset, target_class=1, return_result=True)
-print(result.valid, result.sparsity, result.substituted_components)
+print(result.valid, result.n_substitutions, result.substituted_components)
 ```
 
 ---

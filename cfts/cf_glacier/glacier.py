@@ -29,6 +29,15 @@ def numpy_to_torch(data, device):
     return torch.from_numpy(data).float().to(device)
 
 
+def _predict_batched(model, arr, device, batch_size=64):
+    """Get model predictions for input array in batches without retaining autograd graphs."""
+    with torch.no_grad():
+        return np.concatenate([
+            detach_to_numpy(model(numpy_to_torch(arr[i : i + batch_size], device)))
+            for i in range(0, len(arr), batch_size)
+        ], axis=0)
+
+
 def _ensure_ncl(sample, dataset):
     """Ensure sample and dataset are shaped (C, L) and (N, C, L) respectively.
 
@@ -139,7 +148,7 @@ def glacier_cf(sample, model, target_class=None, dataset=None, lambda_sparse=0.1
     
     def model_predict(arr):
         """Get model predictions for input array."""
-        return detach_to_numpy(model(numpy_to_torch(arr, device)))
+        return _predict_batched(model, arr, device)
     
     def model_predict_torch(arr_torch):
         """Get model predictions for torch tensor."""
@@ -151,7 +160,8 @@ def glacier_cf(sample, model, target_class=None, dataset=None, lambda_sparse=0.1
     
     # Get original prediction
     sample_torch = numpy_to_torch(sample_cf.reshape(1, C, L), device)
-    original_pred = model_predict_torch(sample_torch)
+    with torch.no_grad():
+        original_pred = model_predict_torch(sample_torch)
     original_class = torch.argmax(original_pred, dim=1).item()
     
     # Determine target class
@@ -247,7 +257,8 @@ def glacier_cf(sample, model, target_class=None, dataset=None, lambda_sparse=0.1
     
     # Extract final counterfactual
     cf_final = detach_to_numpy(cf_tensor)[0]  # Remove batch dimension
-    cf_prediction = detach_to_numpy(model_predict_torch(cf_tensor))[0]
+    with torch.no_grad():
+        cf_prediction = detach_to_numpy(model_predict_torch(cf_tensor))[0]
     
     # Revert to original orientation
     cf_out = _revert_orientation(cf_final, sample_ori)
@@ -285,7 +296,7 @@ def glacier_cf_multi_objective(sample, model, target_class=None, dataset=None, l
     device = next(model.parameters()).device
     
     def model_predict(arr):
-        return detach_to_numpy(model(numpy_to_torch(arr, device)))
+        return _predict_batched(model, arr, device)
     
     def model_predict_torch(arr_torch):
         return model(arr_torch)
@@ -296,7 +307,8 @@ def glacier_cf_multi_objective(sample, model, target_class=None, dataset=None, l
     
     # Get original prediction
     sample_torch = numpy_to_torch(sample_cf.reshape(1, C, L), device)
-    original_pred = model_predict_torch(sample_torch)
+    with torch.no_grad():
+        original_pred = model_predict_torch(sample_torch)
     original_class = torch.argmax(original_pred, dim=1).item()
     
     # Determine target class and get target samples
@@ -375,7 +387,8 @@ def glacier_cf_multi_objective(sample, model, target_class=None, dataset=None, l
     
     # Extract final result
     cf_final = detach_to_numpy(cf_tensor)[0]
-    cf_prediction = detach_to_numpy(model_predict_torch(cf_tensor))[0]
+    with torch.no_grad():
+        cf_prediction = detach_to_numpy(model_predict_torch(cf_tensor))[0]
     
     # Revert to original orientation
     cf_out = _revert_orientation(cf_final, sample_ori)
