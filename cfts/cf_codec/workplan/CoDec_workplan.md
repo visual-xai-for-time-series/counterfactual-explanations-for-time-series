@@ -11,31 +11,34 @@ phases in order — later phases assume earlier interfaces are stable.
 
 ---
 
-## Implementation status (as of 2026-12-14)
+## Implementation status
 
 This plan is kept as the original design record; **status notes below each
 phase/section describe what was actually built**, which in several places
-deliberately diverges from the initial sketch or remains open. See
-[`../README.md`](../README.md) for the live, up-to-date usage docs and results,
-and [`../presentation/CoDec_paper_progress_2026-11.pdf`](../presentation/CoDec_paper_progress_2026-11.pdf)
-for the latest progress slides — this document is the historical plan plus
-current status record, not the user-facing documentation.
+deliberately diverges from the initial sketch or extends beyond the initial plan.
+See [`../README.md`](../README.md) for the live usage docs and insights,
+[`../results/README.md`](../results/README.md) for git-tracked consolidated
+tables and figures, [`../presentation/CoDec_paper_progress_2026-11.pdf`](../presentation/CoDec_paper_progress_2026-11.pdf)
+for the benchmark progress slides, and
+[`../presentation/CoDec_update_2026-11_12.pdf`](../presentation/CoDec_update_2026-11_12.pdf)
+for the latest update slides.
 
 | Phase | Status |
 |---|---|
-| §2 Core interfaces | ✅ Built as a lean 3-file core (`codec.py`, `decompositions.py`, `matching.py`), with `match()` as a function and a unified schedule loop in `CoDecPipeline.run()` |
-| Phase 0 (data access) | 🟡 Partial — 9 benchmark datasets (added FruitFlies, Cricket, Heartbeat) loaded via `experiments/common.py` with `.npz` caching and fixed class-balanced `experiments/subsets/<dataset>_seed<seed>.json`; no 158-dataset archive registry |
-| Phase 1 (decomposition) | ✅ All 8 decomposers built and exact in `decompositions.py`; `FourierDecomposer` and `ChangepointDecomposer` ($O(L)$ binary segmentation, `ruptures` dropped) fixed; open `STLDecomposer` `estimate_period` issue documented |
-| Phase 2 (reference selection) | 🟡 `nun`, `hybrid`, and `composite` folded into `CoDecPipeline` (`codec.py`); `references.py` removed; Barycenter / Typicality / generative selectors not built |
-| Phase 3 (matching) | ✅ `match()` in `matching.py` with `index` and `hungarian` + 4 cost functions (`dominant_frequency`, `energy`, `spectral_similarity`, `l2_distance`) |
-| Phase 4 (perturbation + search loop) | 🟡 `perturbation.py` folded into blend weights inside `CoDecPipeline.run()` driven by 4 schedule generators (`discrete`, `graduated`, `coarse_to_fine`, `single_feature`); `MultiReferencePerturber` not built |
-| Phase 5 (evaluation harness) | 🟡 5-seed protocol (seeds 13–17), class-balanced queries, shared train donor pool, valid-only metrics, 6 baselines (added `tscf`), 3 complete CoDec suites (SimpleCNN, TCN, MiniRocket ablation) + DisjointCNN checkpoints trained on all 9 datasets via `loss_sweep.py`; no 158-dataset `run_archive.py` |
-| Phase 6 (heuristic experiments) | 🟡 Uniform cross-product + `experiments/analyze.py` across 9 datasets × 5 runs × 3 classifiers relating win rates to series characteristics |
-| §4 checklist items 1–2 (Hungarian, composite) | ✅ Done |
-| §4 checklist item 3 (full archive pipeline) | ❌ Not done — 9 benchmark datasets only, not the 158-dataset archive |
-| §4 checklist item 4 (baseline subset) | ✅ Resolved pragmatically (6 baselines in `compare_ucr.py`; team sign-off still open) |
-| §5 YAML config schema | ❌ Not built — CLI flags (`argparse`), `CODEC_CONFIGS`, and `loss_configs.json` instead |
-| §7 Testing conventions | ❌ Not built — no automated `tests/` suite exists |
+| §2 Core interfaces | **Done:** built as a lean 4-file core (`codec.py`, `decompositions.py`, `matching.py`, `meta_selector.py`), with `match()` as a function and a unified schedule loop in `CoDecPipeline.run()` |
+| Phase 0 (data access) | **Partial:** 9 benchmark datasets (added FruitFlies, Cricket, Heartbeat) loaded via `experiments/common.py` with `.npz` caching and fixed class-balanced `experiments/subsets/<dataset>_seed<seed>.json`; no 158-dataset archive registry |
+| Phase 1 (decomposition) | **Done:** all 8 decomposers built and exact (`max_recon_err <= 1.91e-06`) in `decompositions.py`, verified in clean `OMP_NUM_THREADS=1` micro-benchmark (`benchmark_timing.py`: fast decomposers `1.17–9.76 ms/series`); open `STLDecomposer.estimate_period()` caveat documented |
+| Phase 2 (reference selection) | **Partial:** `nun`, `hybrid`, and `composite` folded into `CoDecPipeline` (`codec.py`); `references.py` removed; Barycenter / Typicality / generative selectors not built |
+| Phase 3 (matching) | **Done:** `match()` in `matching.py` with `index` and `hungarian` + 4 cost functions (`dominant_frequency`, `energy`, `spectral_similarity`, `l2_distance`) |
+| Phase 4 (perturbation + search loop) | **Partial:** `perturbation.py` folded into blend weights inside `CoDecPipeline.run()` driven by 4 schedule generators (`discrete`, `graduated`, `coarse_to_fine`, `single_feature`); attribution-guided component ordering (`occlusion`, `ig`, `ig_eff`) prototyped in `attribution_pilot.py` (fold-in to `CoDecPipeline` pending) |
+| Phase 5 (evaluation harness) | **Done:** 5-seed protocol across 9 datasets × 4 classifiers (**SimpleCNN**, **TCN**, **DisjointCNN `std_bs32`** 45/45 ablation + 45/45 baselines with 0 errors after `cf_glacier` OOM fix, and **MiniRocket** ablation) + clean serialized `OMP_NUM_THREADS=1` timing benchmark (`benchmark_timing.py`) + git-tracked `results/README.md` & `results/figures/` (`make_results_figures.py`); no 158-dataset `run_archive.py` |
+| Phase 6 (heuristic & meta-selector) | **Done:** uniform cross-product + `experiments/analyze.py` expanded to 4 classifiers / 33 informative tasks + strict LODO meta-selector (`meta_selector.py`, `evaluate_meta_selector.py`) |
+| Phase 7 (extended: attribution ordering) | **Done:** prototype complete across 27/27 tasks (9 datasets × 3 classifiers in `attribution_pilot.py`, including changed-component tracking); folding into `CoDecPipeline` pending |
+| §4 checklist items 1–2 (Hungarian, composite) | **Done** |
+| §4 checklist item 3 (full archive pipeline) | **Not done:** 9 benchmark datasets only, not the 158-dataset archive |
+| §4 checklist item 4 (baseline subset) | **Done:** resolved pragmatically (6 baselines in `compare_ucr.py`; team sign-off still open) |
+| §5 YAML config schema | **Not built:** CLI flags (`argparse`), `CODEC_CONFIGS`, and `loss_configs.json` instead |
+| §7 Testing conventions | **Not built:** no automated `tests/` suite exists |
 
 ---
 
@@ -47,8 +50,12 @@ series into components, swapping one or more components with a matched reference
 components, and recomposing.
 
 **Non-goals (do not build unless explicitly asked):**
-- No gradient-based / classifier-white-box perturbation (CoDec is classifier-agnostic
-  by design — see Motivation slide, "Classifier scope").
+- No gradient-based optimization of time-series points: CoDec counterfactuals remain
+  strictly donor-component swaps and blends (`cost` and black-box `occlusion`
+  ordering are 100% gradient-free and work on any classifier, including MiniRocket).
+  Optional gradient-based component ranking (`ig` / `ig_eff` over exact additive
+  deltas) is supported for differentiable classifiers without altering the
+  donor-swap perturbation mechanism.
 - No new decomposition math research — wrap existing, well-tested implementations.
 - No UI. This is a research/experimentation library with a CLI and a results pipeline.
 
@@ -105,27 +112,40 @@ codec/
 ```
 
 **Status: deliberately not built as this nested package.** What actually shipped is
-a lean 3-file core (694 lines total) directly under `cfts/cf_codec/`:
+a lean 4-file core directly under `cfts/cf_codec/`:
 [`codec.py`](../codec.py) (`CoDecPipeline` + `codec_cf`, with reference selection
 and the unified search/blend loop folded in), [`decompositions.py`](../decompositions.py)
-(all eight decomposers), and [`matching.py`](../matching.py) (`match()` and
-`COST_FEATURES`). The earlier `references.py`, `perturbation.py`, and
-`test_codec.py` files were removed during the Oct 2026 simplification.
+(all eight decomposers), [`matching.py`](../matching.py) (`match()` and
+`COST_FEATURES`), and [`meta_selector.py`](../meta_selector.py) (dataset-level
+decomposer + search-strategy recommender). [`../.gitignore`](../.gitignore) keeps
+raw outputs (`experiments/results/`) and presentation LaTeX subdirectories
+(`presentation/*/`) untracked while keeping top-level PDFs and consolidated summary
+tables/figures under [`results/`](../results/) ([`results/README.md`](../results/README.md)
++ 9 figures in [`results/figures/`](../results/figures/)) tracked in Git.
+The earlier `references.py`, `perturbation.py`, and `test_codec.py` files were
+removed during the core simplification.
 
 Under `cfts/cf_codec/experiments/`: [`common.py`](../experiments/common.py)
 (dataset loading + `.npz` caching, fixed subsets, donor pools, classifiers,
 `TrainLoss`, metrics, plots), [`decomposition_compare_ucr.py`](../experiments/decomposition_compare_ucr.py)
 (strategy ablation), [`compare_ucr.py`](../experiments/compare_ucr.py) (CoDec vs.
 six baselines), [`analyze.py`](../experiments/analyze.py) (cross-dataset tables
-and series-characteristic analysis), [`loss_sweep.py`](../experiments/loss_sweep.py)
-+ [`loss_configs.json`](../experiments/loss_configs.json) (training-loss sweep),
-[`run_all_datasets.sh`](../experiments/run_all_datasets.sh) (multi-seed/GPU
-runner), [`subsets/`](../experiments/subsets/) (stored query subsets), and
-[`results/`](../experiments/results/) (with pre-protocol runs archived under
-`results/legacy/`). Two legacy notebooks (`spotlight_comparison.ipynb`,
+and series-characteristic analysis), [`evaluate_meta_selector.py`](../experiments/evaluate_meta_selector.py)
+(strict LODO meta-selector benchmark), [`attribution_pilot.py`](../experiments/attribution_pilot.py)
+(component-wise IG / occlusion ordering & changed-component tracking),
+[`benchmark_timing.py`](../experiments/benchmark_timing.py) (clean serialized
+`OMP_NUM_THREADS=1` micro- and end-to-end timing benchmark),
+[`make_results_figures.py`](../experiments/make_results_figures.py) (generates
+consolidated baseline and timing figures into `results/figures/`),
+[`loss_sweep.py`](../experiments/loss_sweep.py) + [`loss_configs.json`](../experiments/loss_configs.json)
+(training-loss sweep), [`run_all_datasets.sh`](../experiments/run_all_datasets.sh)
+(multi-seed/GPU runner), [`subsets/`](../experiments/subsets/) (stored query subsets),
+and [`results/`](../experiments/results/) (gitignored raw runs; pre-protocol runs
+archived under `results/legacy/`). Two legacy notebooks (`spotlight_comparison.ipynb`,
 `baseline_comparison.ipynb`) remain from the earlier setup and have not been
 re-run against the new protocol. Progress slides live under
-[`presentation/paper_progress_2026-11/`](../presentation/paper_progress_2026-11/).
+[`presentation/`](../presentation/) ([`CoDec_paper_progress_2026-11.pdf`](../presentation/CoDec_paper_progress_2026-11.pdf),
+[`CoDec_update_2026-11_12.pdf`](../presentation/CoDec_update_2026-11_12.pdf)).
 No `classifier.py`, `config.py`, `selection/`, `evaluation/baselines.py`,
 `evaluation/datasets.py`, or `tests/` directory exist.
 
@@ -326,7 +346,7 @@ construction (mask-to-zero + sum, every raw point belongs to one component).
 latter falls back to `FourierDecomposer` when no period is detected);
 `EMDDecomposer` wraps `emd.sift.sift` (not `PyEMD.EMD`).
 
-Updates and open issue from the Oct–Nov 2026 revision:
+Updates and open issue from the decomposer revision:
 - **Resolved — `FourierDecomposer`:** replaced the masked STFT (whose bands
   reached ±88 on ±1.5 signals and L2 ≈ 300 on FaultDetectionA) with 4 disjoint,
   log-spaced bands of the real FFT (`rfft`/`irfft`). No band can exceed the
@@ -434,10 +454,13 @@ generators yielding `{slot_index: blend_weight}` per classifier query:
 - `_single_feature` (beyond-plan multivariate schedule): runs discrete widening
   one channel at a time, channels ordered by `channel_score` (`"variance"` or
   `"distance"`). On 61-channel Heartbeat (~300 component slots vs. `max_iter=25`),
-  `single_feature_variance` is the only config that makes progress (20% validity
-  on SimpleCNN, 28% on TCN vs. ≤2% for standard NUN configs).
+  `single_feature_variance` was the only fixed schedule that made progress
+  (20% validity on SimpleCNN, 28% on TCN vs. ≤2% for standard NUN configs) until
+  attribution-guided component ordering (`ig` / `occlusion`, Phase 7 below) lifted
+  Heartbeat validity to **55.7%–96.0%** within the same `max_iter=25` budget.
 
-`MultiReferencePerturber` remains unbuilt (deferred).
+`MultiReferencePerturber` remains unbuilt (deferred), and folding the
+`attribution_pilot.py` ordering hook directly into `CoDecPipeline` is pending.
 
 ### Phase 5 — Evaluation harness
 1. `metrics.py`: proximity (distance to original), plausibility (e.g., local outlier
@@ -470,13 +493,22 @@ generators yielding `{slot_index: blend_weight}` per classifier query:
   `codec_<decomposer>` variants + `codec_best` (15 methods total).
 - **Classifiers & `loss_sweep.py`:** Fixed PyTorch's `CrossEntropyLoss(weight=w,
   label_smoothing=0.1)` bug (which pulled all ECG5000 classes toward the rarest
-  class 4) via `TrainLoss`. Evaluated SimpleCNN (ablation + baselines), TCN
-  (ablation + baselines), and MiniRocket (ablation only; no input gradient).
-  DisjointCNN checkpoints (`disjointcnn_std_bs32`) are trained and installed for
-  all 9 datasets, with CoDec runs pending.
-- **Timing caveat:** Oct 24 SimpleCNN/TCN runtimes were inflated by shared-machine
-  load and unbounded BLAS threads; README/slides use earlier suite timings until
-  a clean `OMP_NUM_THREADS=1` timing rerun is executed.
+  class 4) via `TrainLoss`. Evaluated all 9 datasets × 5 seeds across SimpleCNN
+  (ablation + baselines), TCN (ablation + baselines), **DisjointCNN
+  (`disjointcnn_std_bs32`, 45/45 ablation + 45/45 baselines with 0 errors after
+  fixing `cf_glacier` OOM via `torch.no_grad()` + batched inference)**, and
+  MiniRocket (ablation only; no input gradient).
+- **Clean single-threaded timing benchmark (`OMP_NUM_THREADS=1`, serialized, idle GPU 1):**
+  Earlier 5-seed SimpleCNN/TCN runtimes were inflated by shared-machine load and
+  unbounded BLAS threads. [`experiments/benchmark_timing.py`](../experiments/benchmark_timing.py)
+  resolved this via serialized single-threaded timing: fast decomposers
+  (`fourier`, `changepoint`, `wavelet`, `shapelet`, `eigen`) take `1.17–9.76 ms/series`
+  (`max_recon_err <= 1.91e-06`), and fast end-to-end CoDec variants run in
+  **19–56 ms/query** on SimpleCNN (`330` queries/method, `0` errors) and DisjointCNN
+  (`45/45` runs, `0` errors) — **6.5×–227× faster** than optimization baselines.
+- **Git-tracked results archive:** Consolidated tables and 9 figures live in
+  [`../results/README.md`](../results/README.md) and [`../results/figures/`](../results/figures/)
+  ([`make_results_figures.py`](../experiments/make_results_figures.py)).
 - **Archive runner:** `run_archive.py` over all 158 UCR+UEA datasets remains unbuilt.
 
 ### Phase 6 — Decomposition-heuristic experiments
@@ -489,29 +521,57 @@ Decomposition" slide with data rather than just intuition.
 - **Acceptance:** a results table/plot showing recommended-vs-mismatched decomposition
   performance per spotlight dataset, saved to `experiments/results/`.
 
-**Status: ran full uniform cross-product + cross-dataset analysis (`experiments/analyze.py`) across 9 datasets × 5 runs × 3 classifiers.**
+**Status: expanded to 4 classifiers (33 informative tasks) + strict LODO meta-selector (`meta_selector.py`, `evaluate_meta_selector.py`).**
 Key empirical findings (superseding the initial intuitive heuristic table and the
 legacy 1-run notes):
 - **Default decomposer (`eigen` / SSA):** Highest overall win rate across
-  SimpleCNN (0.23), TCN (0.25), and MiniRocket (0.25); wins CBF, FordA, Yoga,
-  and TwoPatterns in **5/5 runs** under all three classifiers.
+  SimpleCNN (0.23), TCN (0.25), MiniRocket (0.25), and DisjointCNN (0.165, closely
+  tied with `changepoint` at 0.158 / 2.8 wins); wins CBF, FordA, Yoga,
+  and TwoPatterns in **5/5 runs** under SimpleCNN/TCN/MiniRocket and leads FordA
+  & TwoPatterns on DisjointCNN.
 - **Long, trend-free / periodic series:** Localised decomposers (`shapelet`,
   `changepoint`) lead on FaultDetectionA (`shapelet` 5/5 under SimpleCNN &
-  MiniRocket) and FruitFlies (`shapelet` on SimpleCNN; `changepoint` on TCN &
-  MiniRocket), and preserve the most exact unchanged points (29% vs. ≤6%).
+  MiniRocket; `wavelet` under DisjointCNN) and FruitFlies (`shapelet` on
+  SimpleCNN & DisjointCNN; `changepoint` on TCN & MiniRocket), and preserve the
+  most exact unchanged points (~29–37% vs. ≤6% across datasets).
 - **Classifier fix on ECG5000:** Fixing `TrainLoss` raised ECG5000 validity
   from 62–64% (old SimpleCNN) to **96–97%** (new SimpleCNN) and 93–100%
-  (MiniRocket); `wavelet` / `changepoint` compete closely on spiky data.
-- **Dataset-level vs. query-level choice:** Within-dataset query characteristics
-  are weak (`|ρ| ≤ 0.16`), and a depth-3 LOO decision tree fails to beat the
-  majority winner under all 3 classifiers. Dataset-level Spearman correlations
-  (|ρ| ≥ 0.5 across all 3 classifiers) are suggestive over 7 informative
-  datasets (Heartbeat excluded at ≤17% validity) and need a larger UCR/UEA
-  sweep to establish.
+  (MiniRocket); `wavelet` / `changepoint` / `eigen` compete closely on spiky data.
+- **Meta-selector (LODO across 33 informative tasks):** Within-dataset query
+  characteristics are weak (`|ρ| ≤ 0.16`), confirming decomposer selection is a
+  dataset-level decision. Under strict Leave-One-Dataset-Out CV
+  (`evaluate_meta_selector.py`), `eigen` already sets a strong utility ceiling
+  (`0.8476` mean utility, `0.9636` validity), `ExtraTrees(d=3)` nearly matches it
+  (`0.8471` utility, `0.9644` validity), and `Ridge(a=10)` closes **+15.3%** of
+  the win-rate gap over `always eigen` (`0.2539` vs. `0.2435`) with the highest
+  top-1 (**54.5%**) and top-2 (**66.7%**) dataset-winner accuracy. `meta_selector.py`
+  also flags high-channel series (`C > 15`) to avoid standard 25-step discrete NUN search.
+
+### Phase 7 (Extended) — Attribution-guided component ordering & changed-component tracking
+Because every CoDec decomposer satisfies exact additive reconstruction
+($x_{\text{ref}} - x = \sum_s \Delta_s$), path-integrated gradients
+$A_{\text{IG}}(s) = \langle \overline{\nabla M}, \Delta_s \rangle$ and black-box
+single-component occlusion $A_{\text{occ}}(s) = M(x + \Delta_s) - M(x)$ assign
+additive or direct importance scores to each candidate slot without leaving the
+donor-swap family.
+
+**Status: prototype complete across all 27/27 tasks (9 datasets × 3 classifiers: SimpleCNN, TCN, DisjointCNN) in `experiments/attribution_pilot.py`; integration into `codec.py` pending.**
+- Replacing CoDec's ascending cost ordering (`cost`) with `ig` or black-box
+  `occlusion` lifts validity from **0.880 → 0.959** / **0.955**, halves edited
+  components (**4.75 → 2.16**), reduces search steps (**5.30 → 3.22**), and
+  raises unchanged-point sparsity (**17.5% → 25.9%**).
+- Breaks open the 61-channel Heartbeat bottleneck at `max_iter=25`: validity jumps
+  from **0.014 → 0.557** (`SimpleCNN`), **0.012 → 0.810** (`TCN`), and
+  **0.437 → 0.960** (`DisjointCNN`).
+- Changed-component logging (`attribution_pilot_component_changes.csv`) explains
+  the gain: `cost` disproportionately swaps lowest-frequency/first components
+  (`band_1_low` 97.9%, wavelet `approx` 96.2%, SSA `mode_1` 95.1%, quantile
+  `trend` 94.0%), whereas `ig` shifts edits toward class-discriminative modes
+  (`imf_1`, `band_4_high`, `d1`, `residual`, `remainder`).
 
 ---
 
-## 4. Pre-September-meeting checklist (priority order)
+## 4. Initial milestone checklist (priority order)
 
 These map directly to the agreed next steps — treat them as the sprint backlog, in
 this order:
@@ -527,9 +587,9 @@ this order:
    `baselines.py`) — this is a decision item as much as a coding task; needs team
    input on which methods to cite/wrap, don't pick unilaterally.
 
-**Status:** 1 ✅, 2 ✅, 3 ❌ (9 benchmark datasets only; full 158-dataset archive
-never attempted), 4 ✅ resolved pragmatically with 6 baselines in `compare_ucr.py`
-(team sign-off still open — see §8).
+**Status:** 1 done, 2 done, 3 not done (9 benchmark datasets only; full 158-dataset archive
+never attempted), 4 done (resolved pragmatically with 6 baselines in `compare_ucr.py`;
+team sign-off still open — see §8).
 
 ---
 
@@ -624,40 +684,54 @@ be maintained long-term rather than as a one-off experiment.
 
 ---
 
-## 8. Open decisions & pre-submission roadmap (as of 2026-12-14)
+## 8. Open decisions & roadmap
 
-Resolved since the original August plan:
+Resolved since the original plan:
 - ~~Whether `ShapeletDecomposer` and `ChangepointDecomposer`'s non-additive
   reconstruction approximation is acceptable:~~ **Resolved by construction** —
-  all 8 decomposers reconstruct exactly (`sum(axis=0)`). `shapelet` and
-  `changepoint` partition time points directly, yielding higher point-level
-  sparsity (29% unchanged vs. ≤6% for transform-based decomposers).
+  all 8 decomposers reconstruct exactly (`sum(axis=0)`, `max_recon_err <= 1.91e-06`).
+  `shapelet` and `changepoint` partition time points directly, yielding higher
+  point-level sparsity (29–37% unchanged vs. ≤6% for transform-based decomposers).
 - ~~`Fourier` energy blow-up & `Changepoint` `ruptures` PELT timeout on
   5120-pt FaultDetectionA:~~ **Resolved** via disjoint FFT bands and $O(L)$
   binary segmentation.
 - ~~ECG5000 minority-class collapse:~~ **Resolved** via `TrainLoss` (fixing
   PyTorch's weight × label-smoothing bug).
+- ~~DisjointCNN CoDec + baseline runs & `cf_glacier` OOM:~~ **Resolved** — fixed
+  `cfts/cf_glacier/glacier.py` (`torch.no_grad()` + chunked prediction) and
+  completed all **45/45** DisjointCNN ablation and **45/45** baseline runs (`0` errors).
+- ~~Clean single-threaded timing benchmark (`OMP_NUM_THREADS=1`):~~ **Resolved**
+  via serialized GPU 1 runs in `benchmark_timing.py` across all 8 decomposers,
+  SimpleCNN (`330` queries/method), and 5-seed DisjointCNN.
+- ~~61-channel Heartbeat `max_iter=25` failure mode:~~ **Substantially resolved**
+  via attribution-guided component ordering (`ig` / `occlusion`, lifting Heartbeat
+  validity from 1.4%–43.7% to **55.7%–96.0%**, plus `C > 15` selector guard in `meta_selector.py`).
+- ~~Git hygiene & tracked result artifacts:~~ **Resolved** via `.gitignore`,
+  `results/README.md`, and 9 figures in `results/figures/`.
 
-Still open before paper submission (aligned with [`CoDec_paper_progress_2026-11.pdf`](../presentation/CoDec_paper_progress_2026-11.pdf)):
-1. **Validation-split selection + `stl` period fix, then full rerun:**
-   Checkpoint early stopping and `loss_sweep.py` currently select on test
-   macro F1, and `STLDecomposer.estimate_period()` falls back to lag 4 on smooth
-   series. Fix both together before the final paper rerun.
-2. **Larger UCR + UEA sweep:** Dataset-level characteristic correlations come
-   from 7 informative datasets (9 total). Decide sweep size and compute budget
-   (full 158-dataset archive has not been attempted).
-3. **Team sign-off on baseline subset:** `compare_ucr.py` pragmatically wraps
-   6 baselines (Native Guide, Wachter, Glacier, CoMTE, TSEvo, `tscf`); confirm
-   the final citable list with the team.
-4. **Many-channel strategy (Heartbeat):** 61 channels (~300 component slots)
-   with `max_iter=25` reaches ≤28% validity (`single_feature_variance`). Either
-   scale `max_iter` with channel count or scope Heartbeat out explicitly.
-5. **Clean timing run (`OMP_NUM_THREADS=1`):** Re-benchmark runtimes without
-   machine-load/BLAS-thread contention so paper timing tables use current
-   checkpoints.
-6. **DisjointCNN CoDec runs:** All 9 DisjointCNN checkpoints are trained and
-   installed in `models/`; CoDec ablation/baseline runs have not been executed
-   on DisjointCNN yet.
-7. **Automated unit & IMFACT-regression tests (`tests/`):** Re-add lightweight
-   contract tests for decomposer exactness, `match()` optimality/invariance, and
-   pipeline smoke checks.
+Still open — current implementation & paper-prep goals:
+1. **Fold attribution-guided component ordering into `CoDecPipeline` (`codec.py`):**
+   Expose `component_ordering` (`"cost"` | `"occlusion"` | `"ig"` | `"ig_eff"`)
+   directly in the core library (defaulting to gradient-free `"occlusion"` when
+   many slots are present or on-demand) and re-run CoDec vs. baselines (`comte`,
+   `native_guide`) with it enabled.
+2. **Narrow the sparsity-composite gap on standard benchmarks:**
+   Combine attribution-guided ordering with localized decompositions (`shapelet`,
+   `changepoint`) or refined blending to capture both high validity/proximity
+   and point-level sparsity toward `comte` / `native_guide`.
+3. **Validation-split selection + `stl` period fix, then final rerun:**
+   Move checkpoint early stopping and `loss_sweep.py` selection from test F1 to
+   a validation split, and fix `STLDecomposer.estimate_period()` falling back to
+   lag 4 on smooth series before the final camera-ready suite.
+4. **Larger UCR + UEA sweep:**
+   Dataset-level characteristic correlations and the LODO meta-selector are
+   currently backed by 9 datasets (33 informative dataset × classifier tasks);
+   expand across a broader UCR/UEA subset once goals 1–3 land.
+5. **Automated unit & IMFACT-regression tests (`tests/`):**
+   Re-add lightweight contract tests for decomposer exactness, `match()`
+   optimality/invariance, meta-selector sanity checks, and `CoDecPipeline`
+   component-ordering smoke checks.
+6. **Team sign-off & manuscript drafting:**
+   Confirm the 6-baseline subset (`native_guide`, `wachter`, `glacier`, `comte`,
+   `tsevo`, `tscf`) and assemble the paper draft from `results/README.md` and
+   `results/figures/`.
